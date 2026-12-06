@@ -1,6 +1,6 @@
 # FoldLink
 
-**Use your Android phone seamlessly from your laptop, Chromebook, Android desktop, or tablet — apps in resizable windows, screen mirroring, Samsung DeX / Desktop Mode, live audio, synced clipboard, and call control over Wi-Fi or USB-C.**
+**Use your Android phone seamlessly from your Googlebook laptop, Chromebook, Android desktop, or tablet — apps in resizable windows, screen mirroring, Samsung DeX / Desktop Mode, live audio, synced clipboard, and call control over Wi-Fi or USB-C.**
 
 [![Support on Ko-fi](https://img.shields.io/badge/Support%20on-Ko--fi-FF5E5B?logo=ko-fi&logoColor=white)](https://ko-fi.com/ivan_1981)
 ![Android](https://img.shields.io/badge/Android-11%2B%20(Wireless%20ADB)-3DDC84?logo=android&logoColor=white)
