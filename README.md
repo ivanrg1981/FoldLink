@@ -102,6 +102,8 @@ Download the latest APKs from **[Releases](../../releases/latest)**. FoldLink in
   Make sure your phone is **unlocked** when starting DeX and that **Settings → Display → Taskbar** is enabled on your Samsung phone.
 - **Does FoldLink require root or a PC?**
   No root and no terminal/PC required — everything pairs directly inside the app.
+- **Android / Google Play Protect shows a warning when installing the APK. Is it safe?**
+  Yes. Because FoldLink is distributed directly on GitHub instead of Google Play, Android asks you to allow installing unknown apps and Play Protect may show an unrecognized-app warning. You can verify the official APKs against the **SHA-256 checksums** listed in every GitHub Release.
 - **How do I access diagnostic logs for a bug report?**
   Open **Settings (⚙)** and tap the **`FoldLink v5.x.x`** header **5 times** to reveal hidden diagnostic tools.
 
@@ -209,6 +211,8 @@ Descarga las últimas APKs en **[Releases](../../releases/latest)**. FoldLink in
   Asegúrate de tener el móvil **desbloqueado** al iniciar DeX y de tener activada **Ajustes → Pantalla → Barra de tareas** en tu Samsung.
 - **¿Necesito root o un PC para configurarlo?**
   No. Todo funciona sin root y sin comandos: el emparejamiento se hace directamente desde FoldLink.
+- **Android / Google Play Protect muestra un aviso al instalar el APK. ¿Es normal?**
+  Sí. Al descargarse directamente desde GitHub y no desde Google Play, Android pide activar *«Instalar aplicaciones desconocidas»* y Play Protect puede avisar de que no reconoce la app. Puedes verificar los APKs oficiales comparando sus **checksums SHA-256** publicados en cada Release de GitHub.
 - **¿Cómo obtengo logs de diagnóstico si quiero reportar un fallo?**
   Abre **Ajustes (⚙)** y toca **5 veces seguidas** sobre el título **`FoldLink v5.x.x`** para mostrar las herramientas ocultas de diagnóstico.
 
