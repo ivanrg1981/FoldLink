@@ -10,6 +10,12 @@
 
 ---
 
+## 📸 Screenshots
+<img width="2880" height="1800" alt="FoldLink_App" src="https://github.com/user-attachments/assets/93a5adc7-0c6e-4a87-baf2-6bd4fb5a27e8" />
+<img width="2880" height="1800" alt="FoldLink_multiple_apps" src="https://github.com/user-attachments/assets/d41346c1-a39b-492a-b2db-33b2eeb0ebfc" />
+<img width="2880" height="1800" alt="FoldLink_Dex" src="https://github.com/user-attachments/assets/862dfe34-983d-4cd7-b716-b336e3e3c359" />
+
+
 ## ✨ What FoldLink Does
 
 FoldLink turns any Android desktop, Chromebook, or tablet into a fast, low-latency workspace for **any Android phone** (Samsung Galaxy, Google Pixel, Xiaomi, OnePlus, Motorola, foldables, and more) — **100% free and ad-free**, powered by `scrcpy` over Direct LAN TCP or USB-C.
