@@ -3,6 +3,7 @@
 **Use your Android phone seamlessly from your Googlebook laptop, Chromebook, Android desktop, or tablet — apps in resizable windows, screen mirroring, Samsung DeX / Desktop Mode, live audio, synced clipboard, and call control over Wi-Fi or USB-C.**
 
 [![Download APK](https://img.shields.io/github/v/release/ivanrg1981/FoldLink?label=Download%20APK&color=22C55E&logo=github)](https://github.com/ivanrg1981/FoldLink/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/ivanrg1981/FoldLink/total?color=0EA5E9&label=Downloads)](https://github.com/ivanrg1981/FoldLink/releases/latest)
 [![Support on Ko-fi](https://img.shields.io/badge/Support%20on-Ko--fi-FF5E5B?logo=ko-fi&logoColor=white)](https://ko-fi.com/ivan_1981)
 ![Android](https://img.shields.io/badge/Android-11%2B%20(Wireless%20ADB)-3DDC84?logo=android&logoColor=white)
 ![Languages](https://img.shields.io/badge/Languages-11%20Supported-0EA5E9)
