@@ -1,0 +1,1453 @@
+package com.foldlink.app
+
+import android.app.ActivityManager
+import android.app.ActivityOptions
+import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.Rect
+import android.hardware.usb.UsbDevice
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import android.net.Uri
+import android.net.wifi.WifiManager
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.widget.Toast
+import androidx.core.content.pm.ShortcutInfoCompat
+import androidx.core.content.pm.ShortcutManagerCompat
+import androidx.core.graphics.drawable.IconCompat
+import com.foldlink.app.adb.AdbClient
+import com.foldlink.app.adb.AdbDiscoveryManager
+import com.foldlink.app.adb.AdbKeyManager
+import com.foldlink.app.adb.AdbTransportType
+import com.foldlink.app.adb.DiscoveredUsbDevice
+import com.foldlink.app.adb.DiscoveredWifiDevice
+import com.foldlink.app.adb.SavedWifiEndpoint
+import com.foldlink.app.adb.UsbAdbClient
+import com.foldlink.app.adb.WifiAdbClient
+import com.foldlink.app.clipboard.ClipboardHistoryItem
+import com.foldlink.app.clipboard.ClipboardStatusKind
+import com.foldlink.app.clipboard.ClipboardSyncManager
+import com.foldlink.app.companion.CallStatus
+import com.foldlink.app.companion.CompanionClient
+import com.foldlink.app.companion.PhoneCallState
+import com.foldlink.app.device.DesktopResolutionPreset
+import com.foldlink.app.device.DeviceAppRepository
+import com.foldlink.app.device.DeviceInspector
+import com.foldlink.app.device.DeviceProfile
+import com.foldlink.app.device.DisplayMode
+import com.foldlink.app.device.FoldPosture
+import com.foldlink.app.device.RemoteAppInfo
+import com.foldlink.app.device.RemoteDisplayInfo
+import com.foldlink.app.device.StreamSettings
+import com.foldlink.app.device.VideoCodecPreference
+import com.foldlink.app.i18n.AppLanguage
+import com.foldlink.app.i18n.AppStrings
+import com.foldlink.app.i18n.DONATE_URL
+import com.foldlink.app.i18n.stringsForCode
+import com.foldlink.app.scrcpy.ScrcpyAudioBridge
+import com.foldlink.app.scrcpy.ScrcpySession
+import com.foldlink.app.util.DiagnosticLogBuffer
+import com.foldlink.app.viewmodel.ConnectionStatus
+import io.github.muntashirakon.adb.AdbPairingRequiredException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.IOException
+import java.lang.ref.WeakReference
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
+
+data class FoldLinkCoreState(
+    val connectionStatus: ConnectionStatus = ConnectionStatus.DISCONNECTED,
+    val statusMessage: String? = null,
+    val errorMessage: String? = null,
+    val isPairingInProgress: Boolean = false,
+    val pairingMessage: String? = null,
+    val deviceProfile: DeviceProfile? = null,
+    val settings: StreamSettings = StreamSettings(),
+    val usbDevices: List<DiscoveredUsbDevice> = emptyList(),
+    val wifiConnectDevices: List<DiscoveredWifiDevice> = emptyList(),
+    val wifiPairingDevices: List<DiscoveredWifiDevice> = emptyList(),
+    val companionDevices: List<DiscoveredWifiDevice> = emptyList(),
+    val savedEndpoints: List<SavedWifiEndpoint> = emptyList(),
+    val installedApps: List<RemoteAppInfo> = emptyList(),
+    val recentPackages: List<String> = emptyList(),
+    val isLoadingApps: Boolean = false,
+    val catalogDiagnostic: String = "",
+    val clipboardHistory: List<ClipboardHistoryItem> = emptyList(),
+    val clipboardStatus: String = "Ready to sync",
+    val clipboardStatusKind: ClipboardStatusKind = ClipboardStatusKind.READY,
+    val activeCastWindowCount: Int = 0,
+    val companionConnected: Boolean = false,
+    val callStatus: CallStatus = CallStatus(),
+    val audioStreaming: Boolean = false,
+    val audioMuted: Boolean = false,
+    val remoteDisplays: List<RemoteDisplayInfo> = listOf(RemoteDisplayInfo(0, "Display 0"))
+)
+
+/**
+ * Process-wide coordinator shared between the compact App Cast launcher (MainActivity),
+ * every independent resizable Googlebook OS window (CastWindowActivity), the persistent
+ * background phone-audio stream (ScrcpyAudioBridge), and FoldLink Companion (icons,
+ * call control, mobile handoff).
+ */
+class FoldLinkController(private val appContext: Context) {
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val settingsPrefs = appContext.getSharedPreferences("foldlink_settings", Context.MODE_PRIVATE)
+    private val keyManager = AdbKeyManager(appContext)
+    private val discoveryManager = AdbDiscoveryManager(appContext)
+    val appRepository = DeviceAppRepository(appContext)
+    val companionClient = CompanionClient()
+    val audioBridge = ScrcpyAudioBridge(appContext)
+
+    private val _state = MutableStateFlow(FoldLinkCoreState(settings = loadSettings()))
+    val state: StateFlow<FoldLinkCoreState> = _state.asStateFlow()
+
+    @Volatile
+    var activeAdbClient: AdbClient? = null
+        private set
+
+    private val activeSessions = CopyOnWriteArrayList<ScrcpySession>()
+    private val openWindows = ConcurrentHashMap<String, WeakReference<CastWindowActivity>>()
+    private val windowLaunchTimestamps = ConcurrentHashMap<String, Long>()
+
+    @Volatile
+    private var userMutedAudio = false
+
+    @Volatile
+    private var lastConnectedHost: String? = null
+
+    @Volatile
+    private var lastConnectedPort: Int = 0
+
+    @Volatile
+    private var userRequestedDisconnect = false
+
+    private var postureAndHealthJob: Job? = null
+    private var reconnectJob: Job? = null
+    private var autoConnectAttempted = false
+
+    val clipboardSyncManager = ClipboardSyncManager(appContext) { text, paste ->
+        activeSessions.forEach { session ->
+            try {
+                session.setPhoneClipboard(text, paste)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    init {
+        clipboardSyncManager.autoSyncEnabled = _state.value.settings.autoSyncClipboard
+        clipboardSyncManager.start()
+        discoveryManager.start()
+        registerNetworkCallback()
+
+        scope.launch {
+            discoveryManager.usbDevices.collect { list ->
+                _state.update { it.copy(usbDevices = list) }
+            }
+        }
+        scope.launch {
+            discoveryManager.wifiConnectDevices.collect { list ->
+                _state.update { it.copy(wifiConnectDevices = list) }
+            }
+        }
+        scope.launch {
+            discoveryManager.wifiPairingDevices.collect { list ->
+                _state.update { it.copy(wifiPairingDevices = list) }
+            }
+        }
+        scope.launch {
+            discoveryManager.companionDevices.collect { list ->
+                _state.update { it.copy(companionDevices = list) }
+                if (!companionClient.isConnected.value && _state.value.connectionStatus == ConnectionStatus.CONNECTED) {
+                    val phoneIp = _state.value.deviceProfile?.ipAddress
+                    val match = list.firstOrNull { phoneIp != null && it.host == phoneIp } ?: list.firstOrNull()
+                    if (match != null) {
+                        companionClient.connect(match.host, match.port)
+                    }
+                }
+            }
+        }
+        scope.launch {
+            discoveryManager.savedDevices.collect { list ->
+                _state.update { it.copy(savedEndpoints = list) }
+            }
+        }
+        scope.launch {
+            clipboardSyncManager.history.collect { hist ->
+                _state.update { it.copy(clipboardHistory = hist) }
+            }
+        }
+        scope.launch {
+            clipboardSyncManager.lastSyncStatus.collect { msg ->
+                _state.update { it.copy(clipboardStatus = msg) }
+            }
+        }
+        scope.launch {
+            clipboardSyncManager.statusKind.collect { kind ->
+                _state.update { it.copy(clipboardStatusKind = kind) }
+            }
+        }
+
+        // Persistent background audio stream state
+        scope.launch {
+            audioBridge.isStreaming.collect { streaming ->
+                _state.update { it.copy(audioStreaming = streaming) }
+            }
+        }
+        scope.launch {
+            audioBridge.isMuted.collect { muted ->
+                _state.update { it.copy(audioMuted = muted) }
+            }
+        }
+
+        // Companion bridge collectors (official icons, call control, mobile handoff)
+        scope.launch {
+            companionClient.isConnected.collect { connected ->
+                _state.update { it.copy(companionConnected = connected) }
+            }
+        }
+        scope.launch {
+            companionClient.callStatus.collect { callStatus ->
+                _state.update { it.copy(callStatus = callStatus) }
+                // Duck/mute media audio automatically during active phone calls, restore on IDLE
+                if (callStatus.state == PhoneCallState.OFFHOOK) {
+                    audioBridge.setMuted(true)
+                } else if (callStatus.state == PhoneCallState.IDLE) {
+                    audioBridge.setMuted(userMutedAudio)
+                }
+            }
+        }
+        scope.launch {
+            companionClient.appsCatalogEvents.collect { entries ->
+                val serial = _state.value.deviceProfile?.serial ?: return@collect
+                val updated = withContext(Dispatchers.IO) {
+                    appRepository.saveCompanionApps(serial, entries)
+                }
+                if (updated.isNotEmpty()) {
+                    _state.update {
+                        it.copy(
+                            installedApps = updated,
+                            isLoadingApps = false,
+                            catalogDiagnostic = appRepository.lastCatalogDiagnostic
+                        )
+                    }
+                }
+            }
+        }
+        scope.launch {
+            companionClient.foregroundAppEvents.collect { pkg ->
+                handleMobileHandoff(pkg)
+            }
+        }
+    }
+
+    // ---- Persistent Music / Audio & Media Controls ----
+
+    fun toggleAudioMuted() {
+        userMutedAudio = !userMutedAudio
+        audioBridge.setMuted(userMutedAudio)
+    }
+
+    private var lowLatencyWifiLock: WifiManager.WifiLock? = null
+
+    fun restartAudioBridge() {
+        val client = activeAdbClient ?: return
+        val profile = _state.value.deviceProfile ?: return
+        if (!_state.value.settings.audioEnabled) {
+            updateSettings { it.copy(audioEnabled = true) }
+        }
+        userMutedAudio = false
+        audioBridge.setMuted(false)
+        audioBridge.start(client, profile, useDirectLan = _state.value.settings.directLanTurbo)
+    }
+
+    @Synchronized
+    private fun updateLowLatencyWifiLock() {
+        val needLock = activeSessions.isNotEmpty() && activeAdbClient?.transportType != AdbTransportType.USB
+        try {
+            if (needLock) {
+                if (lowLatencyWifiLock?.isHeld == true) return
+                val wm = appContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return
+                val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                } else {
+                    @Suppress("DEPRECATION")
+                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                }
+                val lock = wm.createWifiLock(mode, "FoldLink:LowLatencyStream")
+                lock.setReferenceCounted(false)
+                lock.acquire()
+                lowLatencyWifiLock = lock
+                DiagnosticLogBuffer.i(TAG, "⚡ Wi-Fi Low-Latency Lock activado en Googlebook")
+            } else {
+                if (lowLatencyWifiLock?.isHeld == true) {
+                    lowLatencyWifiLock?.release()
+                }
+                lowLatencyWifiLock = null
+            }
+        } catch (e: Exception) {
+            DiagnosticLogBuffer.w(TAG, "Wi-Fi lock omitido: ${e.message}")
+        }
+    }
+
+    fun sendMediaKey(keyCode: Int) {
+        val client = activeAdbClient ?: return
+        scope.launch(Dispatchers.IO) {
+            try {
+                client.shell("input keyevent $keyCode")
+            } catch (e: Exception) {
+                DiagnosticLogBuffer.w(TAG, "Media key $keyCode failed: ${e.message}")
+            }
+        }
+    }
+
+    // ---- Call Control (Answer / Hang Up / Phone Speaker) ----
+
+    fun answerPhoneCall() {
+        if (companionClient.isConnected.value && _state.value.callStatus.callAccessGranted) {
+            companionClient.sendAnswerCall()
+        }
+        // ADB fallback ensures answering works even if Companion call permission isn't granted yet
+        val client = activeAdbClient
+        if (client != null && (!companionClient.isConnected.value || !_state.value.callStatus.callAccessGranted)) {
+            scope.launch(Dispatchers.IO) {
+                try {
+                    client.shell("cmd telecom accept-ringing-call 2>/dev/null || input keyevent 79")
+                } catch (e: Exception) {
+                    DiagnosticLogBuffer.w(TAG, "ADB answer call failed: ${e.message}")
+                }
+            }
+        }
+    }
+
+    fun endPhoneCall() {
+        if (companionClient.isConnected.value && _state.value.callStatus.callAccessGranted) {
+            companionClient.sendEndCall()
+        }
+        val client = activeAdbClient
+        if (client != null && (!companionClient.isConnected.value || !_state.value.callStatus.callAccessGranted)) {
+            scope.launch(Dispatchers.IO) {
+                try {
+                    client.shell("cmd telecom end-call 2>/dev/null || input keyevent 6")
+                } catch (e: Exception) {
+                    DiagnosticLogBuffer.w(TAG, "ADB end call failed: ${e.message}")
+                }
+            }
+        }
+    }
+
+    fun toggleCallSpeaker() {
+        val next = !_state.value.callStatus.speakerOn
+        companionClient.sendSetCallSpeaker(next)
+    }
+
+    // ---- Window Lifecycle & Mobile Handoff ----
+
+    fun registerWindow(windowKey: String, activity: CastWindowActivity) {
+        pruneDeadWindows()
+        openWindows[windowKey] = WeakReference(activity)
+        updateWindowCount()
+    }
+
+    fun unregisterWindow(windowKey: String, activity: CastWindowActivity) {
+        val current = openWindows[windowKey]?.get()
+        if (current == null || current === activity) {
+            openWindows.remove(windowKey)
+        }
+        updateWindowCount()
+    }
+
+    fun registerSession(session: ScrcpySession) {
+        activeSessions.add(session)
+        updateLowLatencyWifiLock()
+        updateWindowCount()
+    }
+
+    fun unregisterSession(session: ScrcpySession) {
+        activeSessions.remove(session)
+        updateLowLatencyWifiLock()
+        updateWindowCount()
+    }
+
+    private fun pruneDeadWindows() {
+        val deadKeys = openWindows.entries
+            .filter { (_, ref) ->
+                val act = ref.get()
+                act == null || act.isFinishing || act.isDestroyed
+            }
+            .map { it.key }
+        deadKeys.forEach { openWindows.remove(it) }
+    }
+
+    private fun updateWindowCount() {
+        pruneDeadWindows()
+        val count = maxOf(openWindows.size, activeSessions.size)
+        _state.update { it.copy(activeCastWindowCount = count) }
+    }
+
+    /**
+     * "Relevo con el móvil": closes a Googlebook window ONLY when the same app is confirmed
+     * to be focused on physical Display #0 (never on scrcpy virtual displays).
+     */
+    private fun handleMobileHandoff(packageName: String) {
+        pruneDeadWindows()
+        val existing = openWindows[packageName]?.get() ?: return
+        if (existing.isFinishing || existing.isDestroyed) return
+
+        val launchedAt = windowLaunchTimestamps[packageName] ?: 0L
+        if (System.currentTimeMillis() - launchedAt < 5000L) return
+
+        val client = activeAdbClient ?: return
+        scope.launch {
+            val focusedOnPhysicalPhone = withContext(Dispatchers.IO) {
+                DeviceInspector.isPackageFocusedOnPrimaryDisplay(client, packageName)
+            }
+            if (!focusedOnPhysicalPhone) return@launch
+
+            val stillOpen = openWindows[packageName]?.get() ?: return@launch
+            if (stillOpen.isFinishing || stillOpen.isDestroyed) return@launch
+            val appTitle = _state.value.installedApps.firstOrNull { it.packageName == packageName }?.name
+                ?: packageName
+            DiagnosticLogBuffer.i(TAG, "Relevo con el móvil confirmado en Display #0 para $packageName")
+            stillOpen.closeDueToMobileHandoff(appTitle)
+            showToast(currentStrings().handoffClosed(appTitle))
+        }
+    }
+
+    fun currentStrings(): AppStrings = stringsForCode(_state.value.settings.languageCode)
+
+    private fun hostDisplayName(): String {
+        val model = Build.MODEL?.trim().orEmpty()
+        return if (model.isNotBlank() && !model.equals("unknown", ignoreCase = true)) {
+            model.take(28)
+        } else {
+            "FoldLink"
+        }
+    }
+
+    fun openDonatePage(callerContext: Context) {
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(DONATE_URL)).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        val opened = runCatching {
+            callerContext.startActivity(intent)
+        }.isSuccess
+        if (!opened) {
+            clipboardSyncManager.writeHostClipboard(DONATE_URL)
+            showToast(currentStrings().donateCopiedFallback)
+        }
+    }
+
+    private fun showToast(message: String) {
+        mainHandler.post {
+            try {
+                Toast.makeText(appContext, message, Toast.LENGTH_LONG).show()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    // ---- Auto-Reconnect & Network Monitoring ----
+
+    private fun registerNetworkCallback() {
+        try {
+            val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            val req = NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .build()
+            cm.registerNetworkCallback(req, object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    if (!userRequestedDisconnect &&
+                        (_state.value.connectionStatus == ConnectionStatus.RECONNECTING ||
+                            (_state.value.connectionStatus == ConnectionStatus.DISCONNECTED && lastConnectedHost != null))
+                    ) {
+                        DiagnosticLogBuffer.i(TAG, "Red disponible tras cambio/suspensión -> intentando reconexión")
+                        discoveryManager.startMdnsDiscovery()
+                        triggerAutoReconnect()
+                    }
+                }
+            })
+        } catch (e: Exception) {
+            DiagnosticLogBuffer.w(TAG, "NetworkCallback unavailable: ${e.message}")
+        }
+    }
+
+    private fun triggerAutoReconnect() {
+        if (userRequestedDisconnect) return
+        if (reconnectJob?.isActive == true) return
+        val targetHost = lastConnectedHost ?: discoveryManager.savedDevices.value.firstOrNull()?.host ?: return
+        val fallbackPort = if (lastConnectedPort > 0) lastConnectedPort else {
+            discoveryManager.savedDevices.value.firstOrNull { it.host == targetHost }?.port ?: 0
+        }
+
+        reconnectJob = scope.launch {
+            _state.update {
+                it.copy(
+                    connectionStatus = ConnectionStatus.RECONNECTING,
+                    statusMessage = currentStrings().reconnectingAutoShort
+                )
+            }
+            discoveryManager.startMdnsDiscovery()
+
+            for (attempt in 1..6) {
+                if (userRequestedDisconnect || _state.value.connectionStatus == ConnectionStatus.CONNECTED) {
+                    return@launch
+                }
+                delay(if (attempt == 1) 1200L else 2500L)
+
+                val mdnsMatch = discoveryManager.wifiConnectDevices.value.firstOrNull { it.host == targetHost }
+                    ?: discoveryManager.wifiConnectDevices.value.firstOrNull()
+                val host = mdnsMatch?.host ?: targetHost
+                val port = mdnsMatch?.port ?: fallbackPort
+                if (port !in 1..65535) continue
+
+                DiagnosticLogBuffer.i(TAG, "Intento de reconexión #$attempt -> $host:$port")
+                val ok = connectInternal(
+                    progressMessage = currentStrings().reconnectingTo(host, port, attempt),
+                    silentFailure = true,
+                    preserveWindows = true
+                ) {
+                    WifiAdbClient.connect(keyManager, host, port)
+                }
+                if (ok) {
+                    DiagnosticLogBuffer.i(TAG, "Reconexión completada -> restaurando ventanas abiertas")
+                    pruneDeadWindows()
+                    openWindows.values.forEach { ref ->
+                        ref.get()?.onConnectionRestored()
+                    }
+                    return@launch
+                }
+            }
+
+            _state.update {
+                it.copy(
+                    connectionStatus = ConnectionStatus.DISCONNECTED,
+                    statusMessage = null,
+                    errorMessage = currentStrings().reconnectFailed
+                )
+            }
+        }
+    }
+
+    fun tryAutoReconnectIfConfigured() {
+        if (autoConnectAttempted || _state.value.connectionStatus != ConnectionStatus.DISCONNECTED) return
+        autoConnectAttempted = true
+
+        scope.launch {
+            discoveryManager.refreshUsbDevices()
+            val saved = discoveryManager.savedDevices.value
+
+            delay(850)
+            if (_state.value.connectionStatus != ConnectionStatus.DISCONNECTED) return@launch
+
+            if (saved.isNotEmpty()) {
+                val savedHosts = saved.map { it.host }.toSet()
+                val mdnsMatch = discoveryManager.wifiConnectDevices.value.firstOrNull { it.host in savedHosts }
+                    ?: discoveryManager.wifiConnectDevices.value.firstOrNull()
+                if (mdnsMatch != null) {
+                    connectWifi(mdnsMatch.host, mdnsMatch.port, silentFailure = true)
+                    return@launch
+                }
+            }
+
+            val permittedUsb = discoveryManager.usbDevices.value.firstOrNull { it.hasPermission }
+            if (permittedUsb != null) {
+                connectUsbDevice(permittedUsb.device)
+                return@launch
+            }
+
+            val last = saved.firstOrNull()
+            if (last != null) {
+                connectWifi(last.host, last.port, silentFailure = true)
+            }
+        }
+    }
+
+    fun clearBanners() {
+        _state.update { it.copy(errorMessage = null, statusMessage = null, pairingMessage = null) }
+    }
+
+    fun refreshDiscovery() {
+        discoveryManager.refreshUsbDevices()
+        discoveryManager.startMdnsDiscovery()
+    }
+
+    fun connectUsbDevice(usbDevice: UsbDevice) {
+        userRequestedDisconnect = false
+        reconnectJob?.cancel()
+        discoveryManager.requestUsbPermission(usbDevice) { grantedDevice ->
+            scope.launch {
+                connectInternal(currentStrings().connectingUsb, silentFailure = false, preserveWindows = false) {
+                    UsbAdbClient.connect(discoveryManager.getUsbManager(), grantedDevice, keyManager)
+                }
+            }
+        }
+    }
+
+    fun connectWifi(host: String, port: Int, silentFailure: Boolean = false) {
+        val cleanHost = host.trim()
+        if (cleanHost.isBlank() || port !in 1..65535) {
+            if (!silentFailure) {
+                _state.update { it.copy(errorMessage = currentStrings().enterValidIpPort) }
+            }
+            return
+        }
+        userRequestedDisconnect = false
+        reconnectJob?.cancel()
+        scope.launch {
+            connectInternal("${currentStrings().connectingToPrefix} $cleanHost:$port...", silentFailure = silentFailure, preserveWindows = false) {
+                WifiAdbClient.connect(keyManager, cleanHost, port)
+            }
+        }
+    }
+
+    fun pairWifiDevice(host: String, port: Int, pairingCode: String) {
+        val cleanHost = host.trim()
+        val cleanCode = pairingCode.filter { it.isDigit() }
+        val s = currentStrings()
+        if (cleanHost.isBlank() || port !in 1..65535 || cleanCode.length != 6) {
+            _state.update { it.copy(errorMessage = s.checkIpPortCode) }
+            return
+        }
+        scope.launch {
+            _state.update {
+                it.copy(
+                    isPairingInProgress = true,
+                    errorMessage = null,
+                    pairingMessage = "${s.pairingWithPrefix} $cleanHost:$port..."
+                )
+            }
+            val res = withContext(Dispatchers.IO) {
+                runCatching { WifiAdbClient.pair(keyManager, cleanHost, port, cleanCode) }
+            }
+            res.onSuccess { ok ->
+                val cur = currentStrings()
+                if (ok) {
+                    _state.update {
+                        it.copy(
+                            isPairingInProgress = false,
+                            pairingMessage = cur.pairedSuccess
+                        )
+                    }
+                    discoveryManager.startMdnsDiscovery()
+                } else {
+                    _state.update {
+                        it.copy(
+                            isPairingInProgress = false,
+                            errorMessage = cur.pairingCodeRejected
+                        )
+                    }
+                }
+            }.onFailure { err ->
+                val cur = currentStrings()
+                _state.update {
+                    it.copy(
+                        isPairingInProgress = false,
+                        errorMessage = "${cur.pairingErrorPrefix} ${err.message}"
+                    )
+                }
+            }
+        }
+    }
+
+    fun switchCurrentUsbToWifi() {
+        val client = activeAdbClient ?: return
+        val profile = _state.value.deviceProfile ?: return
+        if (client.transportType != AdbTransportType.USB) return
+
+        scope.launch {
+            _state.update { it.copy(statusMessage = currentStrings().enablingWifiAdb) }
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    client.enableTcpIp(5555)
+                    profile.ipAddress
+                        ?: client.shell("ip -f inet addr show wlan0 2>/dev/null | awk '/inet / {print \$2}' | cut -d/ -f1 | head -n 1")
+                            .trim()
+                }
+            }
+            result.onSuccess { ip ->
+                if (ip.isNotBlank() && ip.contains('.')) {
+                    delay(1200)
+                    connectWifi(ip, 5555)
+                } else {
+                    _state.update {
+                        it.copy(errorMessage = currentStrings().wifiIpNotDetected)
+                    }
+                }
+            }.onFailure { err ->
+                _state.update { it.copy(errorMessage = "${currentStrings().switchToWifiFailedPrefix} ${err.message}") }
+            }
+        }
+    }
+
+    fun removeSavedEndpoint(endpoint: SavedWifiEndpoint) {
+        discoveryManager.removeSavedEndpoint(endpoint)
+    }
+
+    private suspend fun connectInternal(
+        progressMessage: String,
+        silentFailure: Boolean,
+        preserveWindows: Boolean,
+        connector: () -> AdbClient
+    ): Boolean {
+        if (!preserveWindows) {
+            disconnectInternal(keepConnectingBanner = true, keepWindows = false)
+        }
+        _state.update {
+            it.copy(
+                connectionStatus = if (preserveWindows) ConnectionStatus.RECONNECTING else ConnectionStatus.CONNECTING,
+                statusMessage = progressMessage,
+                errorMessage = null
+            )
+        }
+
+        val result = withContext(Dispatchers.IO) {
+            runCatching {
+                val client = connector()
+                val profile = DeviceInspector.inspect(client)
+                val displays = DeviceInspector.listDisplays(client)
+                Triple(client, profile, displays)
+            }
+        }
+
+        return result.fold(
+            onSuccess = { (client, profile, displays) ->
+                activeAdbClient = client
+                DiagnosticLogBuffer.i(
+                    TAG,
+                    "Connected: ${profile.displayTitle} Android ${profile.androidRelease} (SDK ${profile.sdkInt}, OneUI=${profile.oneUiVersion ?: "-"}) phys=${profile.physicalWidth}x${profile.physicalHeight}@${profile.physicalDensity}dpi"
+                )
+
+                val currentSettings = _state.value.settings
+                val tuned = if (profile.isZFold8 &&
+                    client.transportType == AdbTransportType.USB &&
+                    !settingsPrefs.contains("max_fps")
+                ) {
+                    currentSettings.copy(maxFps = 120, bitRateMbps = 16)
+                } else {
+                    currentSettings
+                }
+
+                if (client.transportType != AdbTransportType.USB) {
+                    val parts = client.endpointLabel.split(":")
+                    val host = parts.getOrNull(0)
+                    val port = parts.getOrNull(1)?.toIntOrNull()
+                    if (!host.isNullOrBlank() && port != null) {
+                        lastConnectedHost = host
+                        lastConnectedPort = port
+                        discoveryManager.saveWifiEndpoint(profile.displayTitle, host, port, profile.isZFold8)
+                    }
+                } else if (!profile.ipAddress.isNullOrBlank()) {
+                    lastConnectedHost = profile.ipAddress
+                }
+
+                val cachedApps = withContext(Dispatchers.IO) {
+                    appRepository.loadCachedApps(profile.serial)
+                }
+                val recents = appRepository.loadRecentPackages(profile.serial)
+
+                _state.update {
+                    it.copy(
+                        connectionStatus = ConnectionStatus.CONNECTED,
+                        deviceProfile = profile,
+                        settings = tuned,
+                        installedApps = cachedApps,
+                        recentPackages = recents,
+                        remoteDisplays = displays,
+                        statusMessage = null,
+                        errorMessage = null
+                    )
+                }
+
+                // Start persistent background audio bridge (AAC 128k over Direct LAN TCP -> host speakers/BT)
+                if (tuned.audioEnabled && profile.sdkInt >= 30) {
+                    audioBridge.setMuted(userMutedAudio)
+                    audioBridge.start(client, profile, useDirectLan = tuned.directLanTurbo)
+                }
+
+                // Connect Companion bridge on the phone's Wi-Fi IP (or discovered mDNS entry)
+                val companionHost = profile.ipAddress
+                    ?: lastConnectedHost
+                    ?: discoveryManager.companionDevices.value.firstOrNull()?.host
+                if (!companionHost.isNullOrBlank()) {
+                    companionClient.connect(companionHost, CompanionClient.DEFAULT_PORT)
+                }
+
+                // Put the phone screen into sleek OLED Cast AOD mode so it stays awake for virtual displays
+                if (tuned.castAodOnPhone) {
+                    scope.launch(Dispatchers.IO) {
+                        activatePhoneCastAodSync(client, currentStrings().aodReadyStatus)
+                    }
+                }
+
+                startPostureAndHealthMonitoring(profile)
+                refreshApps(forceRefreshIcons = false)
+                true
+            },
+            onFailure = { err ->
+                DiagnosticLogBuffer.w(TAG, "ADB connect failed: ${err.message}")
+                val cur = currentStrings()
+                val friendly = when {
+                    silentFailure -> null
+                    err is AdbPairingRequiredException -> cur.pairingRequiredError
+                    else -> err.message ?: cur.couldNotConnect
+                }
+                if (!preserveWindows) {
+                    _state.update {
+                        it.copy(
+                            connectionStatus = ConnectionStatus.DISCONNECTED,
+                            statusMessage = null,
+                            errorMessage = friendly
+                        )
+                    }
+                }
+                false
+            }
+        )
+    }
+
+    fun disconnect() {
+        userRequestedDisconnect = true
+        reconnectJob?.cancel()
+        scope.launch {
+            disconnectInternal(keepConnectingBanner = false, keepWindows = false)
+        }
+    }
+
+    private suspend fun disconnectInternal(keepConnectingBanner: Boolean, keepWindows: Boolean) {
+        postureAndHealthJob?.cancel()
+        postureAndHealthJob = null
+        audioBridge.stop()
+
+        val sessions = activeSessions.toList()
+        activeSessions.clear()
+        updateLowLatencyWifiLock()
+        val oldClient = activeAdbClient
+        activeAdbClient = null
+
+        withContext(Dispatchers.IO) {
+            if (!keepConnectingBanner) {
+                hidePhoneCastAodSync(oldClient)
+            }
+            sessions.forEach {
+                try {
+                    it.close()
+                } catch (_: Exception) {
+                }
+            }
+            try {
+                oldClient?.close()
+            } catch (_: Exception) {
+            }
+        }
+        companionClient.disconnect()
+
+        if (!keepWindows) {
+            _state.update {
+                it.copy(
+                    connectionStatus = ConnectionStatus.DISCONNECTED,
+                    deviceProfile = null,
+                    installedApps = emptyList(),
+                    recentPackages = emptyList(),
+                    activeCastWindowCount = 0,
+                    audioStreaming = false,
+                    callStatus = CallStatus(),
+                    statusMessage = if (keepConnectingBanner) it.statusMessage else null
+                )
+            }
+        }
+    }
+
+    fun refreshApps(forceRefreshIcons: Boolean = false) {
+        val client = activeAdbClient ?: return
+        val serial = _state.value.deviceProfile?.serial ?: return
+        if (companionClient.isConnected.value) {
+            companionClient.requestApps()
+        }
+        scope.launch {
+            _state.update { it.copy(isLoadingApps = it.installedApps.isEmpty()) }
+            val apps = withContext(Dispatchers.IO) {
+                appRepository.fetchInstalledApps(client, serial, forceRefreshIcons)
+            }
+            if (apps.isNotEmpty()) {
+                _state.update { curr ->
+                    val currWithIcons = curr.installedApps.count { it.iconPath != null }
+                    val newWithIcons = apps.count { it.iconPath != null }
+                    val chosen = if (currWithIcons > newWithIcons && !forceRefreshIcons) curr.installedApps else apps
+                    curr.copy(
+                        installedApps = chosen,
+                        isLoadingApps = false,
+                        catalogDiagnostic = appRepository.lastCatalogDiagnostic
+                    )
+                }
+            } else {
+                _state.update { it.copy(isLoadingApps = false) }
+            }
+        }
+    }
+
+    fun toggleFavoriteApp(packageName: String) {
+        val serial = _state.value.deviceProfile?.serial ?: return
+        val updatedPins = appRepository.togglePinned(serial, packageName)
+        _state.update { curr ->
+            curr.copy(
+                installedApps = curr.installedApps.map { app ->
+                    app.copy(isPinned = app.packageName in updatedPins)
+                }
+            )
+        }
+    }
+
+    fun getPreferredFormatForApp(packageName: String): DisplayMode = appRepository.loadPreferredFormat(packageName)
+
+    fun savePreferredFormatForApp(packageName: String, mode: DisplayMode) {
+        appRepository.savePreferredFormat(packageName, mode)
+    }
+
+    fun loadAppIconBitmap(iconPath: String?): Bitmap? = appRepository.loadIconBitmap(iconPath)
+
+    // ---- Pinnable Desktop Shortcuts ----
+
+    fun pinAppShortcut(callerContext: Context, app: RemoteAppInfo) {
+        val s = currentStrings()
+        if (!ShortcutManagerCompat.isRequestPinShortcutSupported(callerContext)) {
+            showToast(s.shortcutNotSupported)
+            return
+        }
+        val intent = Intent(callerContext, MainActivity::class.java).apply {
+            action = MainActivity.ACTION_LAUNCH_SHORTCUT
+            putExtra(CastWindowActivity.EXTRA_PACKAGE_NAME, app.packageName)
+            putExtra(CastWindowActivity.EXTRA_TITLE, app.name)
+            putExtra(CastWindowActivity.EXTRA_ICON_PATH, app.iconPath)
+        }
+        val bmp = loadAppIconBitmap(app.iconPath)
+        val icon = if (bmp != null) {
+            IconCompat.createWithBitmap(bmp)
+        } else {
+            IconCompat.createWithResource(callerContext, R.mipmap.ic_launcher)
+        }
+        val shortcut = ShortcutInfoCompat.Builder(callerContext, "foldlink_app_${app.packageName}")
+            .setShortLabel(app.name.take(24))
+            .setLongLabel("${app.name} (FoldLink)")
+            .setIcon(icon)
+            .setIntent(intent)
+            .build()
+        val ok = ShortcutManagerCompat.requestPinShortcut(callerContext, shortcut, null)
+        if (ok) {
+            showToast("${s.shortcutCreatedPrefix} ${app.name}")
+        }
+    }
+
+    // ---- Independent Multi-Window Launcher ----
+
+    fun launchAppInWindow(
+        callerContext: Context,
+        app: RemoteAppInfo,
+        mode: DisplayMode? = null
+    ) {
+        val phoneDefaultMode = if (_state.value.deviceProfile?.foldPosture == FoldPosture.UNFOLDED) {
+            DisplayMode.FOLD_INNER_LANDSCAPE
+        } else {
+            DisplayMode.SMARTPHONE_PORTRAIT
+        }
+        val chosenMode = mode ?: phoneDefaultMode
+        val serial = _state.value.deviceProfile?.serial
+        if (serial != null) {
+            val nextRecents = appRepository.recordRecentApp(serial, app.packageName)
+            _state.update { it.copy(recentPackages = nextRecents) }
+        }
+        openCastWindow(
+            callerContext = callerContext,
+            windowKey = app.packageName,
+            title = app.name,
+            mode = chosenMode,
+            packageName = app.packageName,
+            iconPath = app.iconPath
+        )
+    }
+
+    fun launchScreenModeInWindow(callerContext: Context, mode: DisplayMode) {
+        val profile = _state.value.deviceProfile
+        val deviceName = profile?.displayTitle ?: "Android"
+        val isSamsung = profile?.isSamsung == true
+        val isFoldable = profile?.isFoldable == true
+        val s = currentStrings()
+        val title = when (mode) {
+            DisplayMode.DESKTOP_DEX -> "${s.desktopModeTitle(isSamsung)} — $deviceName"
+            DisplayMode.FOLD_INNER_LANDSCAPE -> "${s.foldOrTabletChip(isFoldable)} — $deviceName"
+            DisplayMode.SMARTPHONE_PORTRAIT -> "${s.formatPortraitShort} — $deviceName"
+            DisplayMode.FREEFORM_APP -> "${s.formatFitShort} — $deviceName"
+            DisplayMode.NATIVE_MIRROR -> "${s.tabMirror} — $deviceName"
+        }
+        openCastWindow(
+            callerContext = callerContext,
+            windowKey = "mode:${mode.id}",
+            title = title,
+            mode = mode,
+            packageName = null,
+            iconPath = null
+        )
+    }
+
+    private fun openCastWindow(
+        callerContext: Context,
+        windowKey: String,
+        title: String,
+        mode: DisplayMode,
+        packageName: String?,
+        iconPath: String?
+    ) {
+        val s = currentStrings()
+        if (activeAdbClient == null) {
+            _state.update { it.copy(errorMessage = s.connectPhoneFirst) }
+            return
+        }
+
+        pruneDeadWindows()
+
+        val existingWindow = openWindows[windowKey]?.get()
+        if (existingWindow != null && !existingWindow.isFinishing && !existingWindow.isDestroyed) {
+            DiagnosticLogBuffer.i(TAG, "Focusing already-open window: $windowKey")
+            try {
+                val am = appContext.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+                am.moveTaskToFront(existingWindow.taskId, ActivityManager.MOVE_TASK_WITH_HOME)
+                return
+            } catch (_: Exception) {
+                val refocus = Intent(callerContext, CastWindowActivity::class.java).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or Intent.FLAG_ACTIVITY_NEW_TASK)
+                    putExtra(CastWindowActivity.EXTRA_WINDOW_KEY, windowKey)
+                }
+                callerContext.startActivity(refocus)
+                return
+            }
+        }
+
+        val maxWin = _state.value.settings.maxSimultaneousWindows.coerceIn(1, 5)
+        if (openWindows.size >= maxWin) {
+            _state.update {
+                it.copy(errorMessage = s.maxWindowsReached(maxWin))
+            }
+            return
+        }
+
+        windowLaunchTimestamps[windowKey] = System.currentTimeMillis()
+        if (!packageName.isNullOrBlank()) {
+            windowLaunchTimestamps[packageName] = System.currentTimeMillis()
+        }
+
+        val intent = Intent(callerContext, CastWindowActivity::class.java).apply {
+            addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_NEW_DOCUMENT or
+                    Intent.FLAG_ACTIVITY_MULTIPLE_TASK
+            )
+            putExtra(CastWindowActivity.EXTRA_WINDOW_KEY, windowKey)
+            putExtra(CastWindowActivity.EXTRA_TITLE, title)
+            putExtra(CastWindowActivity.EXTRA_MODE_ID, mode.id)
+            putExtra(CastWindowActivity.EXTRA_PACKAGE_NAME, packageName)
+            putExtra(CastWindowActivity.EXTRA_ICON_PATH, iconPath)
+        }
+
+        val dm = callerContext.resources.displayMetrics
+        val density = dm.density
+        val profile = _state.value.deviceProfile
+        val targetSpec = profile?.resolveVirtualDisplaySpec(
+            mode = mode,
+            settings = _state.value.settings,
+            hostDensityDpi = dm.densityDpi
+        )
+        val (wDp, hDp) = when (mode) {
+            DisplayMode.DESKTOP_DEX -> 1280 to 760
+            DisplayMode.FOLD_INNER_LANDSCAPE -> {
+                val h = 680
+                val ratio = if (targetSpec != null && targetSpec.height > 0) {
+                    targetSpec.width.toFloat() / targetSpec.height.toFloat()
+                } else {
+                    4f / 3f
+                }
+                val w = ((h - 40) * ratio).toInt().coerceIn(720, 1080)
+                w to h
+            }
+
+            DisplayMode.FREEFORM_APP -> {
+                if (profile?.foldPosture == FoldPosture.UNFOLDED) {
+                    val h = 680
+                    val ratio = (profile.unfoldedWidth.toFloat() / profile.unfoldedHeight.toFloat().coerceAtLeast(1f))
+                        .coerceIn(1.0f, 1.5f)
+                    val w = ((h - 40) * ratio).toInt().coerceIn(720, 1040)
+                    w to h
+                } else {
+                    val h = 760
+                    val ratio = if (profile != null && profile.foldedHeight > 0) {
+                        minOf(profile.foldedWidth, profile.foldedHeight).toFloat() /
+                            maxOf(profile.foldedWidth, profile.foldedHeight).toFloat()
+                    } else {
+                        1248f / 1972f
+                    }
+                    val w = ((h - 40) * ratio).toInt().coerceIn(380, 520)
+                    w to h
+                }
+            }
+            DisplayMode.SMARTPHONE_PORTRAIT -> {
+                val h = 760
+                val ratio = if (targetSpec != null && targetSpec.height > 0) {
+                    targetSpec.width.toFloat() / targetSpec.height.toFloat()
+                } else {
+                    1248f / 1972f
+                }
+                val w = ((h - 40) * ratio).toInt().coerceIn(380, 520)
+                w to h
+            }
+
+            DisplayMode.NATIVE_MIRROR -> {
+                val h = 760
+                val ratio = if (profile != null && profile.physicalHeight > 0) {
+                    profile.physicalWidth.toFloat() / profile.physicalHeight.toFloat()
+                } else {
+                    1248f / 1972f
+                }
+                val w = ((h - 40) * ratio).toInt().coerceIn(340, 960)
+                w to h
+            }
+        }
+        val wPx = (wDp * density).toInt()
+        val hPx = (hDp * density).toInt()
+        val offset = ((openWindows.size % 5) * (36 * density).toInt())
+        val left = ((dm.widthPixels - wPx) / 2).coerceAtLeast(80) + offset
+        val top = ((dm.heightPixels - hPx) / 2).coerceAtLeast(48) + offset
+
+        try {
+            val opts = ActivityOptions.makeBasic()
+                .setLaunchBounds(Rect(left, top, left + wPx, top + hPx))
+            callerContext.startActivity(intent, opts.toBundle())
+        } catch (_: Exception) {
+            callerContext.startActivity(intent)
+        }
+    }
+
+    // ---- Clipboard & Settings ----
+
+    fun pushClipboardToPhone(paste: Boolean = false) {
+        val sent = clipboardSyncManager.pushCurrentHostClipboard(paste)
+        if (!sent) {
+            _state.update { it.copy(statusMessage = currentStrings().clipHostEmpty) }
+        }
+    }
+
+    fun pullClipboardFromPhone() {
+        activeSessions.firstOrNull()?.requestPhoneClipboard()
+    }
+
+    fun sendTextToPhoneClipboard(text: String, paste: Boolean) {
+        clipboardSyncManager.pushTextToPhone(text, paste)
+    }
+
+    fun copyHistoryToHost(text: String) {
+        clipboardSyncManager.writeHostClipboard(text)
+    }
+
+    fun copyDiagnosticsToClipboard(): String {
+        val p = _state.value.deviceProfile
+        val header = buildString {
+            appendLine("=== FoldLink v${BuildConfig.VERSION_NAME} Diagnostics ===")
+            appendLine("Device: ${p?.displayTitle ?: "Disconnected"} | Android ${p?.androidRelease ?: "-"} (SDK ${p?.sdkInt ?: "-"}) OneUI=${p?.oneUiVersion ?: "-"}")
+            appendLine("Physical: ${p?.physicalWidth ?: 0}x${p?.physicalHeight ?: 0}@${p?.physicalDensity ?: 0}dpi | Folded=${p?.foldedWidth}x${p?.foldedHeight}/${p?.foldedDensity} | Unfolded=${p?.unfoldedWidth}x${p?.unfoldedHeight}/${p?.unfoldedDensity}")
+            appendLine("Transport: ${p?.transportType ?: "-"} (${p?.endpointLabel ?: "-"}) | Companion=${_state.value.companionConnected} | Audio=${_state.value.audioStreaming}")
+            appendLine("Catalog: ${_state.value.catalogDiagnostic} | ActiveWindows=${_state.value.activeCastWindowCount} | Lang=${_state.value.settings.languageCode}")
+            appendLine("--- Logs ---")
+            append(DiagnosticLogBuffer.formatReport())
+        }
+        clipboardSyncManager.writeHostClipboard(header)
+        showToast(currentStrings().diagLogsCopied)
+        return header
+    }
+
+    fun clearClipboardHistory() {
+        clipboardSyncManager.clearHistory()
+    }
+
+    fun updateSettings(transform: (StreamSettings) -> StreamSettings) {
+        val prev = _state.value.settings
+        val next = transform(prev)
+        clipboardSyncManager.autoSyncEnabled = next.autoSyncClipboard
+        persistSettings(next)
+        _state.update { it.copy(settings = next) }
+
+        if (prev.audioEnabled != next.audioEnabled) {
+            val client = activeAdbClient
+            val profile = _state.value.deviceProfile
+            if (next.audioEnabled && client != null && profile != null) {
+                audioBridge.setMuted(userMutedAudio)
+                audioBridge.start(client, profile)
+            } else if (!next.audioEnabled) {
+                audioBridge.stop()
+            }
+        }
+
+        if (prev.castAodOnPhone != next.castAodOnPhone) {
+            val client = activeAdbClient
+            if (client != null && client.isConnected) {
+                scope.launch(Dispatchers.IO) {
+                    if (next.castAodOnPhone) {
+                        activatePhoneCastAodSync(client, currentStrings().aodConnectedStatus)
+                    } else {
+                        hidePhoneCastAodSync(client)
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Synchronously dismisses CastAodActivity on Display #0 and wakes the phone BEFORE
+     * checking Keyguard lock state or creating a Samsung DeX / Desktop VirtualDisplay, avoiding any
+     * race where CastAodActivity's immersive hide(systemBars()) is still active at display creation.
+     */
+    fun preparePhoneForDexSync(client: AdbClient) {
+        if (!client.isConnected) return
+        hidePhoneCastAodSync(client)
+        try {
+            val power = client.shell("timeout 3 dumpsys power 2>/dev/null | grep -m1 'mWakefulness='")
+            if (power.contains("Asleep", ignoreCase = true) || power.contains("Dozing", ignoreCase = true)) {
+                client.shell("timeout 3 input keyevent KEYCODE_WAKEUP 2>/dev/null")
+            }
+            Thread.sleep(180)
+        } catch (_: Exception) {
+        }
+    }
+
+    /**
+     * Activates the OLED Cast AOD overlay on Display #0 (e.g. right after Desktop / DeX finishes
+     * initializing while unlocked) when the user has Cast AOD enabled in settings.
+     */
+    fun activatePhoneCastAodIfEnabled(statusLine: String) {
+        if (!_state.value.settings.castAodOnPhone) return
+        setPhoneCastAodVisible(visible = true, statusLine = statusLine)
+    }
+
+    /**
+     * Explicitly shows or hides the OLED Cast AOD overlay on Display #0.
+     */
+    fun setPhoneCastAodVisible(visible: Boolean, statusLine: String = currentStrings().aodDexActiveStatus) {
+        val client = activeAdbClient ?: return
+        if (!client.isConnected) return
+        scope.launch(Dispatchers.IO) {
+            if (visible) {
+                activatePhoneCastAodSync(client, statusLine)
+            } else {
+                hidePhoneCastAodSync(client)
+            }
+        }
+    }
+
+    /**
+     * Ensures the physical phone is awake (or showing FoldLink Companion's OLED AOD clock screen)
+     * in parallel with starting a scrcpy session — NEVER blocks window startup.
+     */
+    fun preparePhoneForCastSession(mode: DisplayMode, windowTitle: String) {
+        val client = activeAdbClient ?: return
+        if (!client.isConnected) return
+        scope.launch(Dispatchers.IO) {
+            if (mode == DisplayMode.DESKTOP_DEX) {
+                preparePhoneForDexSync(client)
+                return@launch
+            }
+            if (mode == DisplayMode.NATIVE_MIRROR) {
+                hidePhoneCastAodSync(client)
+                try {
+                    val power = client.shell("timeout 3 dumpsys power 2>/dev/null | grep -m1 'mWakefulness='")
+                    if (power.contains("Asleep", ignoreCase = true) ||
+                        power.contains("Dozing", ignoreCase = true)
+                    ) {
+                        client.shell("timeout 3 input keyevent KEYCODE_WAKEUP 2>/dev/null")
+                    }
+                } catch (_: Exception) {
+                }
+                return@launch
+            }
+
+            if (_state.value.settings.castAodOnPhone) {
+                activatePhoneCastAodSync(client, windowTitle)
+            } else {
+                try {
+                    val power = client.shell("timeout 3 dumpsys power 2>/dev/null | grep -m1 'mWakefulness='")
+                    if (power.contains("Asleep", ignoreCase = true) || power.contains("Dozing", ignoreCase = true)) {
+                        client.shell("timeout 3 input keyevent KEYCODE_WAKEUP 2>/dev/null")
+                        DiagnosticLogBuffer.i(TAG, "Phone woken via KEYCODE_WAKEUP for virtual session")
+                    }
+                } catch (_: Exception) {
+                }
+            }
+        }
+    }
+
+    private fun activatePhoneCastAodSync(client: AdbClient, statusLine: String) {
+        val cleanStatus = statusLine.trim().take(60)
+        val hostName = hostDisplayName()
+        if (companionClient.isConnected.value) {
+            companionClient.sendShowCastAod(hostName, cleanStatus)
+        }
+        val escapedHost = hostName.replace("'", "'\\''")
+        val escapedStatus = cleanStatus.replace("'", "'\\''")
+        try {
+            val out = client.shell(
+                "timeout 3 am start --display 0 -n com.foldlink.companion/.CastAodActivity " +
+                    "--es host_name '$escapedHost' --es status_line '$escapedStatus' 2>&1"
+            )
+            if (out.contains("Error", ignoreCase = true) || out.contains("does not exist", ignoreCase = true)) {
+                client.shell("timeout 3 input keyevent KEYCODE_WAKEUP 2>/dev/null")
+                DiagnosticLogBuffer.i(TAG, "Cast AOD not installed on phone -> KEYCODE_WAKEUP fallback")
+            } else {
+                DiagnosticLogBuffer.i(TAG, "OLED AOD enabled on phone: '$cleanStatus'")
+            }
+        } catch (e: Exception) {
+            DiagnosticLogBuffer.w(TAG, "Failed to activate OLED AOD on phone: ${e.message}")
+        }
+    }
+
+    private fun hidePhoneCastAodSync(client: AdbClient?) {
+        if (companionClient.isConnected.value) {
+            companionClient.sendHideCastAod()
+        }
+        if (client != null && client.isConnected) {
+            try {
+                client.shell("timeout 3 am broadcast -a com.foldlink.companion.ACTION_HIDE_AOD -p com.foldlink.companion 2>/dev/null")
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun startPostureAndHealthMonitoring(profile: DeviceProfile) {
+        postureAndHealthJob?.cancel()
+        postureAndHealthJob = scope.launch(Dispatchers.IO) {
+            var tick = 0
+            var consecutiveFailures = 0
+            while (isActive) {
+                delay(if (activeSessions.isNotEmpty()) 15_000L else 8_000L)
+                tick++
+                val client = activeAdbClient ?: break
+                try {
+                    if (!client.isConnected) {
+                        throw IOException("ADB client disconnected")
+                    }
+                    if (profile.isFoldable) {
+                        val (posture, sizePair, density) = DeviceInspector.queryFoldPostureAndDisplay(client, true)
+                        val (w, h) = sizePair
+                        _state.update { s ->
+                            val curr = s.deviceProfile ?: return@update s
+                            var updated = curr
+                            if (posture != FoldPosture.UNKNOWN && curr.foldPosture != posture) {
+                                updated = updated.copy(foldPosture = posture)
+                            }
+                            if (w > 0 && h > 0 && density > 0) {
+                                val ratio = minOf(w, h).toFloat() / maxOf(w, h).toFloat()
+                                updated = if (posture == FoldPosture.UNFOLDED || ratio >= 0.72f) {
+                                    updated.copy(
+                                        unfoldedWidth = maxOf(w, h),
+                                        unfoldedHeight = minOf(w, h),
+                                        unfoldedDensity = density
+                                    )
+                                } else {
+                                    updated.copy(
+                                        foldedWidth = minOf(w, h),
+                                        foldedHeight = maxOf(w, h),
+                                        foldedDensity = density
+                                    )
+                                }
+                            }
+                            if (updated != curr) s.copy(deviceProfile = updated) else s
+                        }
+                    } else if (tick % 2 == 0) {
+                        val ping = client.shell("echo FOLDLINK_OK")
+                        if (!ping.contains("FOLDLINK_OK")) {
+                            throw IOException("Empty ADB ping response")
+                        }
+                    }
+                    consecutiveFailures = 0
+                } catch (e: Exception) {
+                    consecutiveFailures++
+                    if (!client.isConnected || consecutiveFailures >= 2) {
+                        if (!userRequestedDisconnect && isActive) {
+                            DiagnosticLogBuffer.w(TAG, "ADB connection lost (${e.message}) -> starting auto-reconnect")
+                            withContext(Dispatchers.Main) {
+                                triggerAutoReconnect()
+                            }
+                            break
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun loadSettings(): StreamSettings {
+        val codecName = settingsPrefs.getString("codec", VideoCodecPreference.H264.name)
+        val codec = VideoCodecPreference.entries.firstOrNull { it.name == codecName }
+            ?: VideoCodecPreference.H264
+        val presetName = settingsPrefs.getString("desktop_preset", DesktopResolutionPreset.FHD_1080P.name)
+        val preset = DesktopResolutionPreset.entries.firstOrNull { it.name == presetName }
+            ?: DesktopResolutionPreset.FHD_1080P
+        val langCode = settingsPrefs.getString("app_language", AppLanguage.AUTO.code) ?: AppLanguage.AUTO.code
+        return StreamSettings(
+            codec = codec,
+            maxFps = settingsPrefs.getInt("max_fps", 60),
+            bitRateMbps = settingsPrefs.getInt("bitrate_mbps", 8),
+            audioEnabled = settingsPrefs.getBoolean("audio_enabled", true),
+            turnScreenOffOnMirror = settingsPrefs.getBoolean("screen_off_mirror", false),
+            stayAwake = settingsPrefs.getBoolean("stay_awake", true),
+            desktopPreset = preset,
+            autoSyncClipboard = settingsPrefs.getBoolean("auto_clipboard", true),
+            hidePhoneSoftKeyboard = settingsPrefs.getBoolean("hide_soft_kb", true),
+            maxSimultaneousWindows = settingsPrefs.getInt("max_windows", 3).coerceIn(1, 5),
+            excludeSensitiveApps = settingsPrefs.getBoolean("exclude_sensitive", true),
+            emulateTouchForMouse = settingsPrefs.getBoolean("emulate_touch_mouse", false),
+            castAodOnPhone = settingsPrefs.getBoolean("cast_aod_phone", true),
+            lowLatencyWifiMode = settingsPrefs.getBoolean("low_latency_wifi", true),
+            directLanTurbo = settingsPrefs.getBoolean("direct_lan_turbo", true),
+            languageCode = langCode
+        )
+    }
+
+    private fun persistSettings(s: StreamSettings) {
+        settingsPrefs.edit()
+            .putString("codec", s.codec.name)
+            .putInt("max_fps", s.maxFps)
+            .putInt("bitrate_mbps", s.bitRateMbps)
+            .putBoolean("audio_enabled", s.audioEnabled)
+            .putBoolean("screen_off_mirror", s.turnScreenOffOnMirror)
+            .putBoolean("stay_awake", s.stayAwake)
+            .putString("desktop_preset", s.desktopPreset.name)
+            .putBoolean("auto_clipboard", s.autoSyncClipboard)
+            .putBoolean("hide_soft_kb", s.hidePhoneSoftKeyboard)
+            .putInt("max_windows", s.maxSimultaneousWindows)
+            .putBoolean("exclude_sensitive", s.excludeSensitiveApps)
+            .putBoolean("emulate_touch_mouse", s.emulateTouchForMouse)
+            .putBoolean("cast_aod_phone", s.castAodOnPhone)
+            .putBoolean("low_latency_wifi", s.lowLatencyWifiMode)
+            .putBoolean("direct_lan_turbo", s.directLanTurbo)
+            .putString("app_language", s.languageCode)
+            .apply()
+    }
+
+    companion object {
+        private const val TAG = "FoldLinkController"
+    }
+}

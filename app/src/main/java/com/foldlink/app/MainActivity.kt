@@ -1,0 +1,141 @@
+package com.foldlink.app
+
+import android.content.Intent
+import android.hardware.usb.UsbDevice
+import android.hardware.usb.UsbManager
+import android.os.Build
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.unit.LayoutDirection
+import com.foldlink.app.device.RemoteAppInfo
+import com.foldlink.app.i18n.AppLanguage
+import com.foldlink.app.i18n.LocalStrings
+import com.foldlink.app.i18n.stringsFor
+import com.foldlink.app.ui.screens.AppCastLauncherScreen
+import com.foldlink.app.ui.theme.FoldLinkTheme
+import com.foldlink.app.viewmodel.ConnectionStatus
+
+/**
+ * Compact floating launcher window with Apps, Mirror, DeX / Desktop, Ko-fi Donate button,
+ * multi-device switcher, persistent phone music/audio controls, live call control
+ * (Answer / Hang up / Speaker), pinned shortcut deep-linking, and diagnostics.
+ */
+class MainActivity : ComponentActivity() {
+
+    private lateinit var controller: FoldLinkController
+    private var pendingShortcutApp by mutableStateOf<RemoteAppInfo?>(null)
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        controller = (application as FoldLinkApplication).controller
+
+        val handledUsb = handleIncomingIntent(intent)
+        if (!handledUsb) {
+            controller.tryAutoReconnectIfConfigured()
+        }
+
+        setContent {
+            val state by controller.state.collectAsState()
+            val resolvedLang = AppLanguage.resolve(state.settings.languageCode)
+            val appStrings = stringsFor(resolvedLang)
+            val layoutDirection = if (resolvedLang.isRtl) LayoutDirection.Rtl else LayoutDirection.Ltr
+
+            CompositionLocalProvider(
+                LocalStrings provides appStrings,
+                LocalLayoutDirection provides layoutDirection
+            ) {
+                FoldLinkTheme {
+                    LaunchedEffect(state.connectionStatus, pendingShortcutApp) {
+                        val pending = pendingShortcutApp
+                        if (pending != null && state.connectionStatus == ConnectionStatus.CONNECTED) {
+                            pendingShortcutApp = null
+                            controller.launchAppInWindow(this@MainActivity, pending, mode = null)
+                        }
+                    }
+
+                    AppCastLauncherScreen(
+                        state = state,
+                        loadIconBitmap = controller::loadAppIconBitmap,
+                        onConnectUsb = controller::connectUsbDevice,
+                        onConnectWifi = { host, port -> controller.connectWifi(host, port, silentFailure = false) },
+                        onPairWifi = controller::pairWifiDevice,
+                        onSwitchUsbToWifi = controller::switchCurrentUsbToWifi,
+                        onDisconnect = controller::disconnect,
+                        onRemoveSaved = controller::removeSavedEndpoint,
+                        onRefreshDiscovery = controller::refreshDiscovery,
+                        onRefreshApps = { controller.refreshApps(forceRefreshIcons = true) },
+                        onLaunchApp = { app, mode -> controller.launchAppInWindow(this, app, mode) },
+                        onToggleFavorite = controller::toggleFavoriteApp,
+                        onPinShortcut = { app -> controller.pinAppShortcut(this, app) },
+                        onLaunchScreenMode = { mode -> controller.launchScreenModeInWindow(this, mode) },
+                        onOpenDonate = { controller.openDonatePage(this) },
+                        onPushClipboard = controller::pushClipboardToPhone,
+                        onPullClipboard = controller::pullClipboardFromPhone,
+                        onSendCustomClipboard = controller::sendTextToPhoneClipboard,
+                        onCopyClipboardToHost = controller::copyHistoryToHost,
+                        onClearClipboardHistory = controller::clearClipboardHistory,
+                        onToggleAudioMuted = controller::toggleAudioMuted,
+                        onRestartAudio = controller::restartAudioBridge,
+                        onSendMediaKey = controller::sendMediaKey,
+                        onAnswerCall = controller::answerPhoneCall,
+                        onEndCall = controller::endPhoneCall,
+                        onToggleCallSpeaker = controller::toggleCallSpeaker,
+                        onCopyDiagnostics = controller::copyDiagnosticsToClipboard,
+                        onUpdateSettings = controller::updateSettings,
+                        onClearBanners = controller::clearBanners
+                    )
+                }
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handleIncomingIntent(intent)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun handleIncomingIntent(intent: Intent?): Boolean {
+        if (intent == null) return false
+        if (intent.action == ACTION_LAUNCH_SHORTCUT) {
+            val pkg = intent.getStringExtra(CastWindowActivity.EXTRA_PACKAGE_NAME)
+            val title = intent.getStringExtra(CastWindowActivity.EXTRA_TITLE) ?: pkg.orEmpty()
+            val iconPath = intent.getStringExtra(CastWindowActivity.EXTRA_ICON_PATH)
+            if (!pkg.isNullOrBlank()) {
+                val app = RemoteAppInfo(name = title, packageName = pkg, isSystem = false, iconPath = iconPath)
+                if (controller.state.value.connectionStatus == ConnectionStatus.CONNECTED) {
+                    controller.launchAppInWindow(this, app, mode = null)
+                } else {
+                    pendingShortcutApp = app
+                    controller.tryAutoReconnectIfConfigured()
+                }
+            }
+            return false
+        }
+
+        if (intent.action != UsbManager.ACTION_USB_DEVICE_ATTACHED) return false
+        val device = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
+        } else {
+            intent.getParcelableExtra(UsbManager.EXTRA_DEVICE)
+        }
+        if (device != null) {
+            controller.refreshDiscovery()
+            controller.connectUsbDevice(device)
+            return true
+        }
+        return false
+    }
+
+    companion object {
+        const val ACTION_LAUNCH_SHORTCUT = "com.foldlink.app.LAUNCH_SHORTCUT"
+    }
+}

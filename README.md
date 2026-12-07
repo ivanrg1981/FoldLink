@@ -4,6 +4,7 @@
 
 [![Download APK](https://img.shields.io/github/v/release/ivanrg1981/FoldLink?label=Download%20APK&color=22C55E&logo=github)](https://github.com/ivanrg1981/FoldLink/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/ivanrg1981/FoldLink/total?color=0EA5E9&label=Downloads)](https://github.com/ivanrg1981/FoldLink/releases/latest)
+[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 [![Support on Ko-fi](https://img.shields.io/badge/Support%20on-Ko--fi-FF5E5B?logo=ko-fi&logoColor=white)](https://ko-fi.com/ivan_1981)
 ![Android](https://img.shields.io/badge/Android-11%2B%20(Wireless%20ADB)-3DDC84?logo=android&logoColor=white)
 ![Languages](https://img.shields.io/badge/Languages-11%20Supported-0EA5E9)
@@ -107,6 +108,20 @@ Download the latest APKs from **[Releases](../../releases/latest)**. FoldLink in
   Yes. Because FoldLink is distributed directly on GitHub instead of Google Play, Android asks you to allow installing unknown apps and Play Protect may show an unrecognized-app warning. You can verify the official APKs against the **SHA-256 checksums** listed in every GitHub Release.
 - **How do I access diagnostic logs for a bug report?**
   Open **Settings (⚙)** and tap the **`FoldLink v5.x.x`** header **5 times** to reveal hidden diagnostic tools.
+
+---
+
+## 🛠️ Building from Source & License
+
+FoldLink is open source under the **[GNU General Public License v3.0](LICENSE)**.
+
+- **Modules**: `:app` (main FoldLink host app, v5.0.1), `:companion` (optional phone Companion app, v5.0.0), plus helper agent/bridge sources in `agent/` and `bridge-src/`.
+- **Requirements**: JDK 17, Android SDK 35, and Gradle (or open directly in Android Studio).
+- **Build APKs** (automatically uses debug signing unless you provide your own `keystore.properties` or `FOLDLINK_KEYSTORE_*` environment variables):
+  ```bash
+  gradle :app:assembleRelease :companion:assembleRelease
+  ```
+- **Third-party open-source projects used**: [`scrcpy`](https://github.com/Genymobile/scrcpy) (Apache-2.0) and [`libadb-android`](https://github.com/MuntashirAkon/libadb-android).
 
 ---
 

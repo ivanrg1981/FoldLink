@@ -1,0 +1,20 @@
+# Gradle & Build outputs
+.gradle/
+build/
+**/build/
+local.properties
+.kotlin/
+captures/
+.externalNativeBuild/
+.cxx/
+
+# IDE files
+.idea/
+*.iml
+.DS_Store
+
+# Signing keys & secrets (NEVER commit to Git!)
+*.jks
+*.keystore
+keystore.properties
+google-services.json
